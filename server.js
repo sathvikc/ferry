@@ -7,23 +7,33 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
+const { parseArgs } = require('node:util');
 const { planZip } = require('./zip');
+const peer = require('./peer');
 
 // ---------- config ----------
 
-const PORT = Number(process.env.PORT) || 8080;
+// flags win over environment variables: `node server.js --peer 192.168.1.5:8080 --password ...`
+const { values: args } = parseArgs({
+  options: { port: { type: 'string' }, peer: { type: 'string' }, password: { type: 'string' } },
+});
+
+const PORT = Number(args.port || process.env.PORT) || 8080;
+const PEER = args.peer || process.env.FERRY_PEER || '';         // set: this machine is a client of another ferry
+const PASSWORD = args.password || process.env.FERRY_PASSWORD || ''; // set: only peers that know it can read files
 const DIR = path.resolve(process.env.UPLOAD_DIR || path.join(__dirname, 'uploads'));
 const META = path.join(DIR, 'meta.json');
 const INDEX = path.join(__dirname, 'public', 'index.html');
 
 // ---------- metadata store ----------
 
-fs.mkdirSync(DIR, { recursive: true });
+// in peer mode files live on the other machine, so this one keeps no store
+if (!PEER) fs.mkdirSync(DIR, { recursive: true });
 
 // file record: { id, name, size, crc, type, by, cid, at, folder?, path? }, newest first
 let files = [];
 try {
-  files = JSON.parse(fs.readFileSync(META, 'utf8')).filter(f => fs.existsSync(path.join(DIR, f.id)));
+  if (!PEER) files = JSON.parse(fs.readFileSync(META, 'utf8')).filter(f => fs.existsSync(path.join(DIR, f.id)));
 } catch {
   // first run or unreadable meta.json: start empty
 }
@@ -34,6 +44,7 @@ let saveTimer = null;
 function flush() {
   clearTimeout(saveTimer);
   saveTimer = null;
+  if (PEER) return;
   fs.writeFileSync(META, JSON.stringify(files, null, 1));
 }
 
@@ -235,13 +246,45 @@ function downloadZip(req, res, folderId) {
   pipeTo(res).catch(() => res.destroy()); // client cancelled or a file was deleted mid-stream
 }
 
+// ---------- peer mode and password lock ----------
+
+const host = PEER ? null : peer.createHost({ port: PORT, password: PASSWORD });
+const client = PEER ? peer.createClient({ peer: PEER, password: PASSWORD }) : null;
+
+// a web page on another site must not be able to drive this ferry through the visitor's browser
+const crossSite = req => req.headers.origin !== undefined && req.headers.origin !== `http://${req.headers.host}`;
+
+// in peer mode this ferry answers only its own machine's browser, by name too (blocks DNS rebinding)
+const LOCAL_HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`, `[::1]:${PORT}`]);
+
+function locked(res) {
+  res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('This ferry is password protected.\nRun ferry on your own machine with --peer <this address> --password <password>, then open http://localhost:8080 there.\n');
+}
+
+// B: serve the page from this machine's own disk (so nothing in between can change it) and forward everything else
+function peerRoute(req, res) {
+  if (!LOCAL_HOSTS.has(req.headers.host) || crossSite(req)) return json(res, 403, { error: 'forbidden' });
+  if (req.method === 'GET' && new URL(req.url, 'http://local').pathname === '/') return serveIndex(req, res);
+  client.forward(req, res);
+}
+
 // ---------- router ----------
 
 const server = http.createServer((req, res) => {
+  if (client) return peerRoute(req, res);
+
   const url = new URL(req.url, 'http://local');
   const p = url.pathname;
   const q = url.searchParams;
   const route = `${req.method} ${p}`;
+
+  // encrypted requests from other ferries; they carry their own authentication
+  if (route === 'POST /peer/hello') return host.hello(req, res);
+  if (route === 'POST /peer/req') return host.request(req, res);
+
+  // with a password, the plain site is only for this machine; other machines come in through peer mode
+  if (PASSWORD && (!peer.isLoopback(req) || crossSite(req))) return locked(res);
 
   if (route === 'GET /') return serveIndex(req, res);
   if (route === 'GET /api/info') return json(res, 200, { ips: lanIPs(), port: PORT });
@@ -277,9 +320,39 @@ const server = http.createServer((req, res) => {
 
 server.requestTimeout = 0; // allow multi-GB uploads over slow Wi-Fi
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('\n  Ferry is running. Open on any device on this network:\n');
-  for (const ip of lanIPs()) console.log(`    http://${ip}:${PORT}`);
-  console.log(`    http://localhost:${PORT}  (this machine)\n`);
-  console.log(`  Files are stored in ${DIR}\n`);
-});
+async function start() {
+  if (client) {
+    // connect (and on first run, compare codes) before opening the page, so nothing is ever sent unverified
+    try {
+      await client.connect();
+      await client.probe();
+    } catch (err) {
+      console.error(`\n  Could not connect to ${client.target.label}: ${err.message}\n`);
+      process.exit(1);
+    }
+
+    server.listen(PORT, '127.0.0.1', () => {
+      console.log(`\n  Ferry is linked to ${client.target.label}, encrypted end to end between the two machines.`);
+      console.log(`  Open on this machine: http://localhost:${PORT}\n`);
+    });
+    return;
+  }
+
+  server.listen(PORT, '0.0.0.0', () => {
+    if (PASSWORD) {
+      console.log('\n  Ferry is running with a password. Other machines connect with:\n');
+      for (const ip of lanIPs()) console.log(`    node server.js --peer ${ip}:${PORT} --password <same password>`);
+      console.log(`\n  This machine: http://localhost:${PORT}\n`);
+    } else {
+      console.log('\n  Ferry is running. Open on any device on this network:\n');
+      for (const ip of lanIPs()) console.log(`    http://${ip}:${PORT}`);
+      console.log(`    http://localhost:${PORT}  (this machine)\n`);
+      console.log('  For an encrypted link, run on the other machine:\n');
+      for (const ip of lanIPs()) console.log(`    node server.js --peer ${ip}:${PORT}`);
+      console.log('');
+    }
+    console.log(`  Files are stored in ${DIR}\n`);
+  });
+}
+
+start();
