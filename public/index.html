@@ -467,7 +467,7 @@ let shareUrl = location.origin;
 
 // opened as localhost: show the LAN address instead, since that is what other devices need
 fetch('/api/info').then(r => r.json()).then(({ ips, port }) => {
-  if (['localhost', '127.0.0.1'].includes(location.hostname) && ips[0]) shareUrl = `http://${ips[0]}:${port}`;
+  if (['localhost', '127.0.0.1'].includes(location.hostname) && ips[0]) shareUrl = `${location.protocol}//${ips[0]}:${port}`;
   $('#addr').textContent = shareUrl.replace(/^https?:\/\//, '');
 });
 

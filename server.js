@@ -2,12 +2,15 @@
 // Files stream to ./uploads, metadata lives in ./uploads/meta.json, open browsers get live updates over Server-Sent Events.
 
 const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
 const { planZip } = require('./zip');
+const tls = require('./cert');
 
 // ---------- config ----------
 
@@ -237,7 +240,7 @@ function downloadZip(req, res, folderId) {
 
 // ---------- router ----------
 
-const server = http.createServer((req, res) => {
+function handle(req, res) {
   const url = new URL(req.url, 'http://local');
   const p = url.pathname;
   const q = url.searchParams;
@@ -271,15 +274,40 @@ const server = http.createServer((req, res) => {
   }
 
   json(res, 404, { error: 'not found' });
-});
+}
 
 // ---------- start ----------
 
-server.requestTimeout = 0; // allow multi-GB uploads over slow Wi-Fi
+const cert = tls.load(lanIPs());
+
+const secure = https.createServer({ key: cert.key, cert: cert.cert }, handle);
+secure.requestTimeout = 0; // allow multi-GB uploads over slow Wi-Fi
+
+// someone who types http:// gets sent to https:// instead of a confusing connection error
+const plain = http.createServer((req, res) => {
+  const host = /^[\w.:[\]-]+$/.test(req.headers.host || '') ? req.headers.host : `localhost:${PORT}`;
+  res.writeHead(301, { Location: `https://${host}${req.url}`, 'Content-Length': 0 });
+  res.end();
+});
+
+// one port for both: a TLS connection always starts with byte 0x16 (handshake record)
+const server = net.createServer(socket => {
+  socket.once('readable', () => {
+    const first = socket.read(1);
+    if (!first) return socket.destroy();
+    socket.unshift(first);
+    (first[0] === 0x16 ? secure : plain).emit('connection', socket);
+  });
+  socket.on('error', () => socket.destroy());
+});
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('\n  Ferry is running. Open on any device on this network:\n');
-  for (const ip of lanIPs()) console.log(`    http://${ip}:${PORT}`);
-  console.log(`    http://localhost:${PORT}  (this machine)\n`);
+  console.log('\n  Ferry is running over https. Open on any device on this network:\n');
+  for (const ip of lanIPs()) console.log(`    https://${ip}:${PORT}`);
+  console.log(`    https://localhost:${PORT}  (this machine)\n`);
+  if (cert.renewed) console.log(`  New certificate made (${cert.renewed}).`);
+  console.log('  Browsers will warn once per device because the certificate is self-made.');
+  console.log('  Before you accept, check that the browser shows this SHA-256 fingerprint:\n');
+  console.log(`    ${cert.fingerprint}\n`);
   console.log(`  Files are stored in ${DIR}\n`);
 });
